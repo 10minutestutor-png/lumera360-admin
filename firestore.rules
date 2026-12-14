@@ -1,0 +1,89 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() { return request.auth != null; }
+    function verified() { return signed() && request.auth.token.email_verified == true; }
+    function admin() { return verified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function owner(uid) { return verified() && request.auth.uid == uid; }
+    function mode() { return get(/databases/$(database)/documents/settings/access).data.mode; }
+    function validGrade(g) { return g in ['9','10','11','12']; }
+    function validProfile(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 80 && validGrade(d.grade) &&
+        (!('mobile' in d) || (d.mobile is string && d.mobile.matches('^([+]?[0-9]{7,15})?$')));
+    }
+    function active(uid) {
+      let p = get(/databases/$(database)/documents/users/$(uid)).data;
+      return owner(uid) && (admin() || (p.status == 'active' && (!('expiresAt' in p) || p.expiresAt > request.time)));
+    }
+    match /settings/access {
+      allow read: if true;
+      allow write: if admin() && request.resource.data.keys().hasOnly(['mode']) && request.resource.data.mode in ['open','approval','manual'];
+    }
+    match /admins/{uid} {
+      allow get: if signed() && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+    match /users/{uid} {
+      allow read: if admin() || owner(uid);
+      allow create: if admin() || (owner(uid) &&
+        request.resource.data.keys().hasOnly(['name','email','grade','status','mobile']) &&
+        request.resource.data.email == request.auth.token.email && validProfile(request.resource.data) &&
+        ((mode() == 'open' && request.resource.data.status == 'active') || (mode() == 'approval' && request.resource.data.status == 'pending')));
+      allow update: if admin() || (active(uid) && validProfile(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','grade','mobile']));
+      allow delete: if admin();
+      match /attempts/{id} {
+        allow read: if admin() || active(uid);
+        allow create: if active(uid) && request.resource.data.keys().hasOnly(['grade','chapter','label','score','total','at','timed']) &&
+          validGrade(request.resource.data.grade) && request.resource.data.chapter is int && request.resource.data.chapter >= -1 && request.resource.data.chapter <= 9 &&
+          request.resource.data.label is string && request.resource.data.label.size() <= 150 &&
+          request.resource.data.score is int && request.resource.data.total is int && request.resource.data.score >= 0 && request.resource.data.score <= request.resource.data.total && request.resource.data.total >= 1 && request.resource.data.total <= 100 &&
+          request.resource.data.at is int && request.resource.data.timed is bool;
+        allow update: if false;
+        allow delete: if admin();
+      }
+      match /learning/{id} {
+        allow read: if admin() || active(uid);
+        allow create, update: if active(uid) && request.resource.data.keys().hasOnly(['grade','chapter','at']) && validGrade(request.resource.data.grade) && request.resource.data.chapter is int && request.resource.data.chapter >= 0 && request.resource.data.chapter <= 9 && request.resource.data.at is int;
+        allow delete: if admin();
+      }
+    }
+    // Only verified, active learners and administrators may read published resources.
+    // Drafts are never exposed to student accounts.
+    function contentAccess() {
+      return verified() && (admin() || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && active(request.auth.uid)));
+    }
+    function validContent(d) {
+      return d.keys().hasOnly(['type','title','grade','chapter','body','url','image','count','minutes','updatedAt']) &&
+        d.type in ['post','banner','video','lesson','material','test'] &&
+        d.title is string && d.title.size() > 0 && d.title.size() <= 150 &&
+        (d.grade == 'all' || validGrade(d.grade)) && d.chapter is int && d.chapter >= -1 && d.chapter <= 9 &&
+        d.body is string && d.body.size() <= 12000 && d.url is string && d.url.size() <= 2000 &&
+        d.image is string && d.image.size() <= 2000 && d.count is int && d.count >= 0 && d.count <= 100 &&
+        d.minutes is int && d.minutes >= 0 && d.minutes <= 180 && d.updatedAt is int;
+    }
+    function validBank(d) {
+      return d.keys().hasOnly(['grade','chapter','enabled','questions','updatedAt']) &&
+        validGrade(d.grade) && d.chapter is int && d.chapter >= 0 && d.chapter <= 9 &&
+        d.enabled is bool && d.questions is list && d.questions.size() <= 100 && d.updatedAt is int;
+    }
+    match /contentDrafts/{id} {
+      allow read, delete: if admin();
+      allow create, update: if admin() && validContent(request.resource.data);
+    }
+    match /publishedContent/{id} {
+      allow read: if contentAccess();
+      allow delete: if admin();
+      allow create, update: if admin() && validContent(request.resource.data);
+    }
+    match /bankDrafts/{id} {
+      allow read, delete: if admin();
+      allow create, update: if admin() && validBank(request.resource.data);
+    }
+    match /questionBanks/{id} {
+      allow read: if contentAccess();
+      allow delete: if admin();
+      allow create, update: if admin() && validBank(request.resource.data);
+    }
+  }
+}
